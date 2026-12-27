@@ -112,3 +112,17 @@ Once a day the app tells the developer that one more device uses it, so the numb
 ## License
 
 MIT
+
+## This build: opens on old Intel GPUs
+
+The upstream app asks for an OpenGL 3.3 context and exits silently when the driver cannot
+give one, which is what happens on Intel HD Graphics 2000 (OpenGL 3.1). This build:
+
+- adds the third context attempt eframe 0.38 shipped (a compatibility profile with no minimum
+  version), vendored in `vendor/eframe-0.36.0`;
+- ships Mesa's software OpenGL (`opengl32.dll`, `libgallium_wgl.dll`) beside the exe, so even a
+  driver with no usable OpenGL runs it through llvmpipe;
+- writes `android-desk-error.txt` next to the exe and shows an Arabic message box when something
+  still fails, instead of closing with nothing on screen.
+
+Proven on a GPU-less Windows runner with `MESA_GL_VERSION_OVERRIDE=3.1`: the window opens.
