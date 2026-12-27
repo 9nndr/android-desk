@@ -1,0 +1,125 @@
+name: Windows build that opens on old Intel GPUs
+
+# Builds android-desk with the OpenGL context fallback and with a software OpenGL
+# (Mesa llvmpipe) shipped beside the exe, then proves on a GPU-less runner that the
+# program really opens a window when the driver only offers OpenGL 3.1.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "**"
+    tags-ignore:
+      - "**"
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Build and smoke test
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install NASM (openh264 builds from source)
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Bundle runtime (scrcpy 3.3.4 + adb + companion APK)
+        shell: pwsh
+        run: |
+          $bundle = "dist\win64-bundle"
+          New-Item -ItemType Directory -Force -Path $bundle | Out-Null
+          Copy-Item "target\release\android-desk.exe" "$bundle\android-desk.exe"
+          Copy-Item "packaging\THIRD_PARTY_LICENSES.txt" "$bundle\THIRD_PARTY_LICENSES.txt"
+          Copy-Item "assets\runtime\android-desk-companion.apk" "$bundle\android-desk-companion.apk"
+
+          $zipPath = "$env:TEMP\scrcpy-win64.zip"
+          Invoke-WebRequest -Uri "https://github.com/Genymobile/scrcpy/releases/download/v3.3.4/scrcpy-win64-v3.3.4.zip" -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath "$env:TEMP\scrcpy-extract" -Force
+          $srcDir = Get-ChildItem "$env:TEMP\scrcpy-extract" -Directory | Select-Object -First 1
+          Copy-Item "$($srcDir.FullName)\*" "$bundle\" -Recurse -Force
+          Get-ChildItem $bundle | Select-Object Name, Length
+
+      - name: Ship a software OpenGL beside the exe (Mesa llvmpipe)
+        shell: pwsh
+        run: |
+          $mesa = "https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z"
+          Invoke-WebRequest -Uri $mesa -OutFile "$env:TEMP\mesa.7z"
+          7z x "$env:TEMP\mesa.7z" "-o$env:TEMP\mesa" -y | Out-Null
+          Get-ChildItem "$env:TEMP\mesa\x64" | Select-Object Name, Length
+          Copy-Item "$env:TEMP\mesa\x64\*.dll" "dist\win64-bundle\" -Force
+          if (-not (Test-Path "dist\win64-bundle\opengl32.dll")) { throw "opengl32.dll from Mesa is missing" }
+
+      - name: Smoke test as a machine whose driver only offers OpenGL 3.1
+        shell: pwsh
+        run: |
+          $bundle = (Resolve-Path "dist\win64-bundle").Path
+          $exe = Join-Path $bundle "android-desk.exe"
+          $env:GALLIUM_DRIVER = "llvmpipe"
+          $env:MESA_GL_VERSION_OVERRIDE = "3.1"
+          $env:MESA_GLSL_VERSION_OVERRIDE = "310"
+          $env:RUST_LOG = "eframe=debug,android_desk=info"
+          $proc = Start-Process -FilePath $exe -WorkingDirectory $bundle -PassThru
+          Start-Sleep -Seconds 20
+          $proc.Refresh()
+          if ($proc.HasExited) {
+            Write-Host "FAIL: the program exited by itself, code $($proc.ExitCode)"
+            if (Test-Path (Join-Path $bundle "android-desk-error.txt")) {
+              Write-Host "--- android-desk-error.txt ---"
+              Get-Content (Join-Path $bundle "android-desk-error.txt")
+            }
+            throw "the program never opened a window"
+          }
+          Write-Host "RUNNING pid=$($proc.Id) title='$($proc.MainWindowTitle)'"
+
+          try {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $shot = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            $graphics = [System.Drawing.Graphics]::FromImage($shot)
+            $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+            $shot.Save((Join-Path (Resolve-Path "dist").Path "window-opengl31.png"))
+          } catch {
+            Write-Host "screen capture not available on this runner: $($_.Exception.Message)"
+          }
+
+          $title = $proc.MainWindowTitle
+          Stop-Process -Id $proc.Id -Force
+          if ([string]::IsNullOrWhiteSpace($title)) { throw "process is alive but no window was created" }
+          Write-Host "OK: a window opened on an OpenGL 3.1 driver"
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $zip = "dist\AndroidDesk-v$version-win64-portable-opengl31.zip"
+          Compress-Archive -Path "dist\win64-bundle\*" -DestinationPath $zip -Force
+          Get-ChildItem dist\*.zip, dist\*.png | Select-Object Name, Length
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-portable-opengl31
+          path: |
+            dist/*.zip
+            dist/*.png
+
+      - name: Publish release asset
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/*.png
